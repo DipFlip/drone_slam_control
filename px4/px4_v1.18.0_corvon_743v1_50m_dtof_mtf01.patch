@@ -1,0 +1,328 @@
+diff --git a/boards/corvon/743v1/default.px4board b/boards/corvon/743v1/default.px4board
+index e71df67..499b9c8 100644
+--- a/boards/corvon/743v1/default.px4board
++++ b/boards/corvon/743v1/default.px4board
+@@ -15,6 +15,8 @@ CONFIG_DRIVERS_DIFFERENTIAL_PRESSURE_ASP5033=y
+ CONFIG_DRIVERS_DIFFERENTIAL_PRESSURE_AUAV=y
+ CONFIG_DRIVERS_DIFFERENTIAL_PRESSURE_ETS=y
+ CONFIG_DRIVERS_DIFFERENTIAL_PRESSURE_MS4515=y
++CONFIG_DRIVERS_DISTANCE_SENSOR_TF02PRO=y
++CONFIG_DRIVERS_DISTANCE_SENSOR_TFMINI=y
+ CONFIG_DRIVERS_DSHOT=y
+ CONFIG_DRIVERS_GPS=y
+ CONFIG_DRIVERS_IMU_BOSCH_BMI088=y
+@@ -47,7 +49,6 @@ CONFIG_MODULES_GYRO_FFT=y
+ CONFIG_MODULES_LAND_DETECTOR=y
+ CONFIG_MODULES_LANDING_TARGET_ESTIMATOR=y
+ CONFIG_MODULES_LOAD_MON=y
+-CONFIG_MODULES_LOCAL_POSITION_ESTIMATOR=y
+ CONFIG_MODULES_LOGGER=y
+ CONFIG_MODULES_MAG_BIAS_ESTIMATOR=y
+ CONFIG_MODULES_MANUAL_CONTROL=y
+@@ -62,7 +63,6 @@ CONFIG_MODULES_PAYLOAD_DELIVERER=y
+ CONFIG_MODULES_RC_UPDATE=y
+ CONFIG_MODULES_SENSORS=y
+ CONFIG_MODULES_UXRCE_DDS_CLIENT=y
+-CONFIG_MODULES_VTOL_ATT_CONTROL=y
+ CONFIG_SYSTEMCMDS_ACTUATOR_TEST=y
+ CONFIG_SYSTEMCMDS_BL_UPDATE=y
+ CONFIG_SYSTEMCMDS_DMESG=y
+diff --git a/src/drivers/distance_sensor/tfmini/TFMINI.cpp b/src/drivers/distance_sensor/tfmini/TFMINI.cpp
+index 1d62058..df93e44 100644
+--- a/src/drivers/distance_sensor/tfmini/TFMINI.cpp
++++ b/src/drivers/distance_sensor/tfmini/TFMINI.cpp
+@@ -36,6 +36,8 @@
+ #include <lib/parameters/param.h>
+ #include <lib/drivers/device/Device.hpp>
+ #include <fcntl.h>
++#include <sys/ioctl.h>
++#include <nuttx/serial/tioctl.h>
+ 
+ TFMINI::TFMINI(const char *port, uint8_t rotation) :
+ 	ScheduledWorkItem(MODULE_NAME, px4::serial_port_to_wq(port)),
+@@ -100,85 +102,93 @@ TFMINI::init()
+ 		_px4_rangefinder.set_fov(math::radians(20));
+ 		break;
+ 
++	case 4: // TF02PRO (35m, 100 Hz)
++		_px4_rangefinder.set_min_distance(0.15f);
++		_px4_rangefinder.set_max_distance(35.0f);
++		_px4_rangefinder.set_fov(math::radians(3.0f));
++		break;
++
+ 	default:
+ 		PX4_ERR("invalid HW model %" PRId32 ".", hw_model);
+ 		return -1;
+ 	}
+ 
+-	// status
+-	int ret = 0;
+-
+-	do { // create a scope to handle exit conditions using break
+-
+-		// open fd
+-		_fd = ::open(_port, O_RDWR | O_NOCTTY);
+-
+-		if (_fd < 0) {
+-			PX4_ERR("Error opening fd");
+-			return -1;
+-		}
+-
+-		// baudrate 115200, 8 bits, no parity, 1 stop bit
+-		unsigned speed = B115200;
+-		termios uart_config{};
+-		int termios_state{};
++	// Defer opening serial port to Run() so _fd belongs to the work queue task in NuttX
++	start();
+ 
+-		tcgetattr(_fd, &uart_config);
++	return PX4_OK;
++}
+ 
+-		// clear ONLCR flag (which appends a CR for every LF)
+-		uart_config.c_oflag &= ~ONLCR;
++int
++TFMINI::open_serial()
++{
++	if (_fd >= 0) {
++		::close(_fd);
++		_fd = -1;
++	}
+ 
+-		// set baud rate
+-		if ((termios_state = cfsetispeed(&uart_config, speed)) < 0) {
+-			PX4_ERR("CFG: %d ISPD", termios_state);
+-			ret = -1;
+-			break;
+-		}
++	param_get(param_find("SENS_TFMINI_BAUD"), &_baud);
++	param_get(param_find("SENS_TFMINI_SWAP"), &_swap);
+ 
+-		if ((termios_state = cfsetospeed(&uart_config, speed)) < 0) {
+-			PX4_ERR("CFG: %d OSPD\n", termios_state);
+-			ret = -1;
+-			break;
+-		}
++	_fd = ::open(_port, O_RDWR | O_NOCTTY);
+ 
+-		if ((termios_state = tcsetattr(_fd, TCSANOW, &uart_config)) < 0) {
+-			PX4_ERR("baud %d ATTR", termios_state);
+-			ret = -1;
+-			break;
+-		}
++	if (_fd < 0) {
++		PX4_ERR("Error opening fd");
++		return -1;
++	}
+ 
+-		uart_config.c_cflag |= (CLOCAL | CREAD);	// ignore modem controls
+-		uart_config.c_cflag &= ~CSIZE;
+-		uart_config.c_cflag |= CS8;			// 8-bit characters
+-		uart_config.c_cflag &= ~PARENB;			// no parity bit
+-		uart_config.c_cflag &= ~CSTOPB;			// only need 1 stop bit
+-		uart_config.c_cflag &= ~CRTSCTS;		// no hardware flowcontrol
+-
+-		// setup for non-canonical mode
+-		uart_config.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+-		uart_config.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+-		uart_config.c_oflag &= ~OPOST;
+-
+-		// fetch bytes as they become available
+-		uart_config.c_cc[VMIN] = 1;
+-		uart_config.c_cc[VTIME] = 1;
+-
+-		if (_fd < 0) {
+-			PX4_ERR("FAIL: laser fd");
+-			ret = -1;
+-			break;
+-		}
+-	} while (0);
++	speed_t speed = B115200;
++
++	switch (_baud) {
++	case 9600:   speed = B9600; break;
++	case 19200:  speed = B19200; break;
++	case 38400:  speed = B38400; break;
++	case 57600:  speed = B57600; break;
++	case 115200: speed = B115200; break;
++	case 230400: speed = B230400; break;
++	case 460800: speed = B460800; break;
++	default:     speed = B115200; break;
++	}
+ 
+-	// close the fd
+-	::close(_fd);
+-	_fd = -1;
++	termios uart_config{};
++	tcgetattr(_fd, &uart_config);
++
++	uart_config.c_cflag |= (CLOCAL | CREAD);	// ignore modem controls
++	uart_config.c_cflag &= ~CSIZE;
++	uart_config.c_cflag |= CS8;			// 8-bit characters
++	uart_config.c_cflag &= ~PARENB;			// no parity bit
++	uart_config.c_cflag &= ~CSTOPB;			// only need 1 stop bit
++	uart_config.c_cflag &= ~CRTSCTS;		// no hardware flowcontrol
++
++	// setup for non-canonical raw mode
++	uart_config.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++	uart_config.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	uart_config.c_oflag &= ~(OPOST | ONLCR);
++
++	// fetch bytes as they become available
++	uart_config.c_cc[VMIN] = 0;
++	uart_config.c_cc[VTIME] = 0;
++
++	if (cfsetispeed(&uart_config, speed) < 0 || cfsetospeed(&uart_config, speed) < 0) {
++		PX4_ERR("CFG speed failed");
++		::close(_fd);
++		_fd = -1;
++		return -1;
++	}
+ 
+-	if (ret == PX4_OK) {
+-		start();
++	if (tcsetattr(_fd, TCSANOW, &uart_config) < 0) {
++		PX4_ERR("tcsetattr failed");
++		::close(_fd);
++		_fd = -1;
++		return -1;
+ 	}
+ 
+-	return ret;
++#if defined(TIOCSSWAP)
++	::ioctl(_fd, TIOCSSWAP, _swap ? SER_SWAP_ENABLED : 0);
++#endif
++	tcflush(_fd, TCIFLUSH);
++
++	return PX4_OK;
+ }
+ 
+ int
+@@ -232,7 +242,12 @@ TFMINI::collect()
+ 
+ 		// parse buffer
+ 		for (int i = 0; i < ret; i++) {
+-			tfmini_parse(readbuf[i], _linebuf, &_linebuf_index, &_parse_state, &distance_m);
++			_last_raw[_rx_bytes % 9] = static_cast<uint8_t>(readbuf[i]);
++			_rx_bytes++;
++
++			if (tfmini_parse(readbuf[i], _linebuf, &_linebuf_index, &_parse_state, &distance_m) == 0) {
++				_valid_frames++;
++			}
+ 		}
+ 
+ 		// bytes left to parse
+@@ -265,6 +280,11 @@ void
+ TFMINI::stop()
+ {
+ 	ScheduleClear();
++
++	if (_fd >= 0) {
++		::close(_fd);
++		_fd = -1;
++	}
+ }
+ 
+ void
+@@ -272,8 +292,9 @@ TFMINI::Run()
+ {
+ 	// fds initialized?
+ 	if (_fd < 0) {
+-		// open fd
+-		_fd = ::open(_port, O_RDWR | O_NOCTTY);
++		if (open_serial() != PX4_OK) {
++			return;
++		}
+ 	}
+ 
+ 	// perform collection
+@@ -288,7 +309,11 @@ TFMINI::Run()
+ void
+ TFMINI::print_info()
+ {
+-	printf("Using port '%s'\n", _port);
++	printf("Using port '%s' baud=%" PRId32 " swap=%" PRId32 " rx_bytes=%" PRIu32 " valid_frames=%" PRIu32 "\n",
++	       _port, _baud, _swap, _rx_bytes, _valid_frames);
++	printf("last_raw: %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	       _last_raw[0], _last_raw[1], _last_raw[2], _last_raw[3],
++	       _last_raw[4], _last_raw[5], _last_raw[6], _last_raw[7], _last_raw[8]);
+ 	perf_print_counter(_sample_perf);
+ 	perf_print_counter(_comms_errors);
+ }
+diff --git a/src/drivers/distance_sensor/tfmini/TFMINI.hpp b/src/drivers/distance_sensor/tfmini/TFMINI.hpp
+index a424e59..6cd9c33 100644
+--- a/src/drivers/distance_sensor/tfmini/TFMINI.hpp
++++ b/src/drivers/distance_sensor/tfmini/TFMINI.hpp
+@@ -94,6 +94,14 @@ private:
+ 
+ 	hrt_abstime _last_read{0};
+ 
++	uint32_t _rx_bytes{0};
++	uint32_t _valid_frames{0};
++	uint8_t _last_raw[9] {};
++	int32_t _baud{115200};
++	int32_t _swap{0};
++
++	int open_serial();
++
+ 	perf_counter_t _comms_errors{perf_alloc(PC_COUNT, MODULE_NAME": com_err")};
+ 	perf_counter_t _sample_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": read")};
+ 
+diff --git a/src/drivers/distance_sensor/tfmini/module.yaml b/src/drivers/distance_sensor/tfmini/module.yaml
+index daf1925..eded85c 100644
+--- a/src/drivers/distance_sensor/tfmini/module.yaml
++++ b/src/drivers/distance_sensor/tfmini/module.yaml
+@@ -17,7 +17,22 @@ parameters:
+                 1: TFMINI
+                 2: ISTRA24
+                 3: ISTRA24_100m
++                4: TF02PRO
+             min: 1
+-            max: 3
++            max: 4
+             default: 1
+             reboot_required: true
++        SENS_TFMINI_SWAP:
++            description:
++                short: Swap UART TX and RX pins in hardware
++                long: Uses STM32 TIOCSSWAP to swap UART TX and RX pins when cable is uncrossed.
++            type: boolean
++            default: 0
++            reboot_required: true
++        SENS_TFMINI_BAUD:
++            description:
++                short: TFmini / TF02-Pro UART baud rate
++                long: Serial baud rate (default 115200).
++            type: int32
++            default: 115200
++            reboot_required: true
+diff --git a/src/modules/mavlink/mavlink_receiver.cpp b/src/modules/mavlink/mavlink_receiver.cpp
+index 580090c..d797cd0 100644
+--- a/src/modules/mavlink/mavlink_receiver.cpp
++++ b/src/modules/mavlink/mavlink_receiver.cpp
+@@ -1094,6 +1094,25 @@ MavlinkReceiver::handle_message_set_mode(mavlink_message_t *msg)
+ void
+ MavlinkReceiver::handle_message_distance_sensor(mavlink_message_t *msg)
+ {
++	// Ignore MTF-01's built-in ToF DISTANCE_SENSOR (sysid=200, compid=88) when a
++	// dedicated rangefinder is enabled (MAVLink on MAV_2_CONFIG e.g. 50m dToF on UART8,
++	// or Benewake TF02-Pro / TFmini), so EKF2 and optical flow exclusively use the
++	// dedicated rangefinder for height while still taking optical flow from MTF-01.
++	if (msg->sysid == 200 && msg->compid == 88) {
++		static const param_t p_mav2_cfg = param_find("MAV_2_CONFIG");
++		static const param_t p_tfmini_cfg = param_find("SENS_TFMINI_CFG");
++		static const param_t p_tf02pro_en = param_find("SENS_EN_TF02PRO");
++		int32_t mav2_cfg = 0;
++		int32_t tfmini_cfg = 0;
++		int32_t tf02pro_en = 0;
++
++		if ((p_mav2_cfg != PARAM_INVALID && param_get(p_mav2_cfg, &mav2_cfg) == PX4_OK && mav2_cfg > 0)
++		    || (p_tfmini_cfg != PARAM_INVALID && param_get(p_tfmini_cfg, &tfmini_cfg) == PX4_OK && tfmini_cfg > 0)
++		    || (p_tf02pro_en != PARAM_INVALID && param_get(p_tf02pro_en, &tf02pro_en) == PX4_OK && tf02pro_en > 0)) {
++			return;
++		}
++	}
++
+ 	mavlink_distance_sensor_t dist_sensor;
+ 	mavlink_msg_distance_sensor_decode(msg, &dist_sensor);
+ 

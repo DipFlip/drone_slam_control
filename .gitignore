@@ -1,0 +1,14 @@
+# Large flight artifacts & logs
+*.mcap
+*.ulg
+*.px4
+*.hex
+*.npz
+*.bag
+*.db3
+__pycache__/
+*.pyc
+.DS_Store
+PX4-Autopilot/
+recordings/
+logs/

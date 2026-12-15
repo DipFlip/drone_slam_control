@@ -1,0 +1,34 @@
+services:
+  px4_ev_bridge:
+    image: airy-slam/airy-driver:jazzy
+    container_name: px4_ev_bridge
+    restart: unless-stopped
+    network_mode: host
+    ipc: host
+    devices:
+      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - ./px4_ev_bridge.py:/px4_ev_bridge.py:ro
+      - /home/emil/repos/airy_slam/docker/cyclonedds.xml:/etc/cyclonedds.xml:ro
+    environment:
+      - ROS_DOMAIN_ID=42
+      - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+      - CYCLONEDDS_URI=file:///etc/cyclonedds.xml
+    entrypoint: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && python3 /px4_ev_bridge.py"]
+
+  safe_pos:
+    image: airy-slam/airy-driver:jazzy
+    container_name: safe_pos
+    restart: unless-stopped
+    network_mode: host
+    ipc: host
+    depends_on:
+      - px4_ev_bridge
+    volumes:
+      - ./safe_pos_node.py:/safe_pos_node.py:ro
+      - /home/emil/repos/airy_slam/docker/cyclonedds.xml:/etc/cyclonedds.xml:ro
+    environment:
+      - ROS_DOMAIN_ID=42
+      - RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+      - CYCLONEDDS_URI=file:///etc/cyclonedds.xml
+    entrypoint: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && python3 /safe_pos_node.py"]
